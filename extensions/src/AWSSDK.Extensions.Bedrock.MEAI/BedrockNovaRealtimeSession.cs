@@ -24,7 +24,6 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -205,14 +204,22 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
   /// Pull-based publisher called by the AWS SDK to get the next outbound event.
   /// Returns null to signal stream completion. Uses Channel for async-friendly waiting
   /// instead of BlockingCollection to avoid blocking thread pool threads.
+  /// Writes JSON directly as UTF-8 to avoid an intermediate string allocation.
   /// </summary>
   private async Task<IInvokeModelWithBidirectionalStreamInputEvent> PublishNextEventAsync()
   {
     try
     {
       var jsonEvent = await _outboundChannel.Reader.ReadAsync().ConfigureAwait(false);
-      var bytes = Encoding.UTF8.GetBytes(jsonEvent.ToJsonString());
-      return new BidirectionalInputPayloadPart { Bytes = new MemoryStream(bytes) };
+
+      var ms = new MemoryStream();
+      using (var writer = new System.Text.Json.Utf8JsonWriter(ms))
+      {
+        jsonEvent.WriteTo(writer);
+      }
+      ms.Position = 0;
+
+      return new BidirectionalInputPayloadPart { Bytes = ms };
     }
     catch (ChannelClosedException) { }
     catch (OperationCanceledException) { }
@@ -406,11 +413,14 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
     var usageNode = obj["usage"];
     if (usageNode is not JsonObject usage) return null;
 
+    int inputTokens = usage["inputTokens"]?.GetValue<int>() ?? 0;
+    int outputTokens = usage["outputTokens"]?.GetValue<int>() ?? 0;
+
     return new UsageDetails
     {
-      InputTokenCount = usage["inputTokens"]?.GetValue<int>() ?? 0,
-      OutputTokenCount = usage["outputTokens"]?.GetValue<int>() ?? 0,
-      TotalTokenCount = (usage["inputTokens"]?.GetValue<int>() ?? 0) + (usage["outputTokens"]?.GetValue<int>() ?? 0),
+      InputTokenCount = inputTokens,
+      OutputTokenCount = outputTokens,
+      TotalTokenCount = inputTokens + outputTokens,
     };
   }
 
