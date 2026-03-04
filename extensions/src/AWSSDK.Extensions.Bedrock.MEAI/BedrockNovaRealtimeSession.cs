@@ -23,12 +23,12 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
-using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace Amazon.BedrockRuntime;
@@ -56,8 +56,9 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
   private readonly string _sessionId = Guid.NewGuid().ToString();
   private string _promptName = Guid.NewGuid().ToString();
 
-  // Thread-safe queue for outbound events; the BodyPublisher pulls from this
-  private readonly BlockingCollection<JsonObject> _outboundQueue = new();
+  // Outbound channel: SendClientMessageAsync writes events, BodyPublisher reads them.
+  // Using Channel instead of BlockingCollection to avoid blocking thread pool threads.
+  private readonly Channel<JsonObject> _outboundChannel = Channel.CreateUnbounded<JsonObject>();
   private readonly ConcurrentQueue<RealtimeServerMessage> _inboundQueue = new();
   private readonly SemaphoreSlim _inboundSignal = new(0);
 
@@ -117,7 +118,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
     CancellationToken cancellationToken = default)
   {
     if (message == null) throw new ArgumentNullException(nameof(message));
-    if (cancellationToken.IsCancellationRequested) return;
+    cancellationToken.ThrowIfCancellationRequested();
 
     switch (message)
     {
@@ -180,17 +181,15 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
   {
     if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
-    // Send session end
     try
     {
       EnqueueSessionEnd();
-      _outboundQueue.CompleteAdding();
+      _outboundChannel.Writer.TryComplete();
     }
-    catch { }
+    catch (ChannelClosedException) { }
 
     _response?.Dispose();
     _inboundSignal.Dispose();
-    _outboundQueue.Dispose();
   }
 
   /// <inheritdoc />
@@ -202,25 +201,24 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
 
   #region BodyPublisher (pulls events from the outbound queue)
 
-  private Task<IInvokeModelWithBidirectionalStreamInputEvent> PublishNextEventAsync()
+  /// <summary>
+  /// Pull-based publisher called by the AWS SDK to get the next outbound event.
+  /// Returns null to signal stream completion. Uses Channel for async-friendly waiting
+  /// instead of BlockingCollection to avoid blocking thread pool threads.
+  /// </summary>
+  private async Task<IInvokeModelWithBidirectionalStreamInputEvent> PublishNextEventAsync()
   {
     try
     {
-      if (_outboundQueue.IsCompleted)
-        return Task.FromResult<IInvokeModelWithBidirectionalStreamInputEvent>(null!);
-
-      // Block until an event is available or the collection is completed
-      if (_outboundQueue.TryTake(out var jsonEvent, Timeout.Infinite))
-      {
-        var bytes = Encoding.UTF8.GetBytes(jsonEvent.ToJsonString());
-        return Task.FromResult<IInvokeModelWithBidirectionalStreamInputEvent>(
-          new BidirectionalInputPayloadPart { Bytes = new MemoryStream(bytes) });
-      }
+      var jsonEvent = await _outboundChannel.Reader.ReadAsync().ConfigureAwait(false);
+      var bytes = Encoding.UTF8.GetBytes(jsonEvent.ToJsonString());
+      return new BidirectionalInputPayloadPart { Bytes = new MemoryStream(bytes) };
     }
-    catch (InvalidOperationException) { } // CompleteAdding was called
+    catch (ChannelClosedException) { }
     catch (OperationCanceledException) { }
 
-    return Task.FromResult<IInvokeModelWithBidirectionalStreamInputEvent>(null!);
+    // null signals stream completion (SDK documentation convention; typed as non-nullable)
+    return null!;
   }
 
   #endregion
@@ -246,12 +244,17 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
         _inboundSignal.Release();
       }
     }
-    catch
+    catch (JsonException)
     {
-      // Malformed output event — skip
+      // Malformed JSON in output event payload — skip
     }
   }
 
+  /// <summary>
+  /// Maps Nova Sonic output events to MEAI message types. Uses raw <see cref="JsonObject"/>
+  /// because the AWS SDK does not provide strongly-typed classes for the Nova Sonic event protocol;
+  /// the bidirectional stream exchanges JSON payloads inside <see cref="BidirectionalOutputPayloadPart.Bytes"/>.
+  /// </summary>
   private IEnumerable<RealtimeServerMessage> MapOutputEvent(string eventType, JsonObject obj)
   {
     switch (eventType)
@@ -695,10 +698,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
 
   private void Enqueue(JsonObject evt)
   {
-    if (!_outboundQueue.IsAddingCompleted)
-    {
-      _outboundQueue.Add(evt);
-    }
+    _outboundChannel.Writer.TryWrite(evt);
   }
 
   #endregion
