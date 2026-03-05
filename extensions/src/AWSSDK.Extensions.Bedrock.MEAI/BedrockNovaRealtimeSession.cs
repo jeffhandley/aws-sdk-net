@@ -33,7 +33,7 @@ using System.Threading.Tasks;
 namespace Amazon.BedrockRuntime;
 
 /// <summary>
-/// Provides an <see cref="IRealtimeSession"/> implementation for Amazon Bedrock's Nova Sonic model,
+/// Provides an <see cref="IRealtimeClientSession"/> implementation for Amazon Bedrock's Nova Sonic model,
 /// wrapping the bidirectional streaming protocol where JSON events are exchanged inside
 /// <see cref="BidirectionalInputPayloadPart.Bytes"/> and <see cref="BidirectionalOutputPayloadPart.Bytes"/>.
 /// </summary>
@@ -45,7 +45,7 @@ namespace Amazon.BedrockRuntime;
 /// </remarks>
 #pragma warning disable MEAI001
 [Experimental("MEAI001")]
-internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
+internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
 {
   private readonly IAmazonBedrockRuntime _runtime;
   private readonly string _modelId;
@@ -55,7 +55,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
   private readonly string _sessionId = Guid.NewGuid().ToString();
   private string _promptName = Guid.NewGuid().ToString();
 
-  // Outbound channel: SendClientMessageAsync writes events, BodyPublisher reads them.
+  // Outbound channel: SendAsync writes events, BodyPublisher reads them.
   // Using Channel instead of BlockingCollection to avoid blocking thread pool threads.
   private readonly Channel<JsonObject> _outboundChannel = Channel.CreateUnbounded<JsonObject>();
   private readonly ConcurrentQueue<RealtimeServerMessage> _inboundQueue = new();
@@ -112,7 +112,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
   }
 
   /// <inheritdoc />
-  public async Task SendClientMessageAsync(
+  public async Task SendAsync(
     RealtimeClientMessage message,
     CancellationToken cancellationToken = default)
   {
@@ -129,11 +129,11 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
         HandleAudioCommit();
         break;
 
-      case RealtimeClientConversationItemCreateMessage itemCreate:
+      case RealtimeClientCreateConversationItemMessage itemCreate:
         HandleConversationItemCreate(itemCreate);
         break;
 
-      case RealtimeClientResponseCreateMessage:
+      case RealtimeClientCreateResponseMessage:
         // Nova Sonic generates responses automatically after contentEnd.
         // Sending contentEnd triggers the response.
         break;
@@ -176,9 +176,9 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
   }
 
   /// <inheritdoc />
-  public void Dispose()
+  public ValueTask DisposeAsync()
   {
-    if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+    if (Interlocked.Exchange(ref _disposed, 1) != 0) return default;
 
     try
     {
@@ -189,12 +189,6 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
 
     _response?.Dispose();
     _inboundSignal.Dispose();
-  }
-
-  /// <inheritdoc />
-  public ValueTask DisposeAsync()
-  {
-    Dispose();
     return default;
   }
 
@@ -476,7 +470,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeSession
     // For simplicity, we rely on the contentEnd sent in HandleAudioAppend.
   }
 
-  private void HandleConversationItemCreate(RealtimeClientConversationItemCreateMessage itemCreate)
+  private void HandleConversationItemCreate(RealtimeClientCreateConversationItemMessage itemCreate)
   {
     if (itemCreate.Item?.Contents is null or { Count: 0 }) return;
 
