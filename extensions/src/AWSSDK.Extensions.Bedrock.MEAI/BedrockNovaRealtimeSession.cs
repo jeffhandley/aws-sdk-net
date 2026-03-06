@@ -103,15 +103,6 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
   }
 
   /// <inheritdoc />
-  public Task UpdateAsync(RealtimeSessionOptions options, CancellationToken cancellationToken = default)
-  {
-    // Nova Sonic configures the session at connection time via sessionStart/promptStart events.
-    // Mid-session reconfiguration is not supported by the protocol.
-    Options = options ?? throw new ArgumentNullException(nameof(options));
-    return Task.CompletedTask;
-  }
-
-  /// <inheritdoc />
   public async Task SendAsync(
     RealtimeClientMessage message,
     CancellationToken cancellationToken = default)
@@ -121,19 +112,23 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
 
     switch (message)
     {
-      case RealtimeClientInputAudioBufferAppendMessage audioAppend:
+      case SessionUpdateRealtimeClientMessage sessionUpdate:
+        Options = sessionUpdate.Options ?? throw new ArgumentNullException(nameof(sessionUpdate.Options));
+        break;
+
+      case InputAudioBufferAppendRealtimeClientMessage audioAppend:
         HandleAudioAppend(audioAppend);
         break;
 
-      case RealtimeClientInputAudioBufferCommitMessage:
+      case InputAudioBufferCommitRealtimeClientMessage:
         HandleAudioCommit();
         break;
 
-      case RealtimeClientCreateConversationItemMessage itemCreate:
+      case CreateConversationItemRealtimeClientMessage itemCreate:
         HandleConversationItemCreate(itemCreate);
         break;
 
-      case RealtimeClientCreateResponseMessage:
+      case CreateResponseRealtimeClientMessage:
         // Nova Sonic generates responses automatically after contentEnd.
         // Sending contentEnd triggers the response.
         break;
@@ -264,7 +259,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
         if (!_responseInProgress)
         {
           _responseInProgress = true;
-          yield return new RealtimeServerResponseCreatedMessage(RealtimeServerMessageType.ResponseCreated)
+          yield return new ResponseCreatedRealtimeServerMessage(RealtimeServerMessageType.ResponseCreated)
           {
             RawRepresentation = obj,
           };
@@ -284,7 +279,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
         var text = obj["text"]?.GetValue<string>();
         if (!string.IsNullOrEmpty(text))
         {
-          yield return new RealtimeServerOutputTextAudioMessage(RealtimeServerMessageType.OutputTextDelta)
+          yield return new OutputTextAudioRealtimeServerMessage(RealtimeServerMessageType.OutputTextDelta)
           {
             Text = text,
             RawRepresentation = obj,
@@ -296,7 +291,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
         var audioBase64 = obj["audioChunk"]?.GetValue<string>();
         if (!string.IsNullOrEmpty(audioBase64))
         {
-          yield return new RealtimeServerOutputTextAudioMessage(RealtimeServerMessageType.OutputAudioDelta)
+          yield return new OutputTextAudioRealtimeServerMessage(RealtimeServerMessageType.OutputAudioDelta)
           {
             Audio = audioBase64,
             RawRepresentation = obj,
@@ -323,14 +318,14 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
         {
           new FunctionCallContent(toolUseId, toolName, args)
         };
-        var item = new RealtimeContentItem(contents, id: toolUseId, role: ChatRole.Assistant);
+        var item = new RealtimeConversationItem(contents, id: toolUseId, role: ChatRole.Assistant);
 
-        yield return new RealtimeServerResponseOutputItemMessage(RealtimeServerMessageType.ResponseOutputItemAdded)
+        yield return new ResponseOutputItemRealtimeServerMessage(RealtimeServerMessageType.ResponseOutputItemAdded)
         {
           Item = item,
           RawRepresentation = obj,
         };
-        yield return new RealtimeServerResponseOutputItemMessage(RealtimeServerMessageType.ResponseOutputItemDone)
+        yield return new ResponseOutputItemRealtimeServerMessage(RealtimeServerMessageType.ResponseOutputItemDone)
         {
           Item = item,
           RawRepresentation = obj,
@@ -349,7 +344,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
       case "completionEnd":
         _responseInProgress = false;
         var usage = ParseUsage(obj);
-        yield return new RealtimeServerResponseCreatedMessage(RealtimeServerMessageType.ResponseDone)
+        yield return new ResponseCreatedRealtimeServerMessage(RealtimeServerMessageType.ResponseDone)
         {
           Usage = usage,
           RawRepresentation = obj,
@@ -360,7 +355,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
         var inputText = obj["text"]?.GetValue<string>();
         if (inputText != null)
         {
-          yield return new RealtimeServerInputAudioTranscriptionMessage(
+          yield return new InputAudioTranscriptionRealtimeServerMessage(
             RealtimeServerMessageType.InputAudioTranscriptionCompleted)
           {
             Transcription = inputText,
@@ -373,7 +368,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
         var outputText = obj["text"]?.GetValue<string>();
         if (outputText != null)
         {
-          yield return new RealtimeServerOutputTextAudioMessage(
+          yield return new OutputTextAudioRealtimeServerMessage(
             RealtimeServerMessageType.OutputAudioTranscriptionDelta)
           {
             Text = outputText,
@@ -384,7 +379,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
 
       case "error":
         var errorMsg = obj["message"]?.GetValue<string>() ?? "Unknown error";
-        yield return new RealtimeServerErrorMessage
+        yield return new ErrorRealtimeServerMessage
         {
           Error = new ErrorContent(errorMsg),
           RawRepresentation = obj,
@@ -422,7 +417,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
 
   #region Send Helpers (MEAI → Nova Sonic JSON events)
 
-  private void HandleAudioAppend(RealtimeClientInputAudioBufferAppendMessage audioAppend)
+  private void HandleAudioAppend(InputAudioBufferAppendRealtimeClientMessage audioAppend)
   {
     if (audioAppend.Content is null || !audioAppend.Content.HasTopLevelMediaType("audio"))
       return;
@@ -470,7 +465,7 @@ internal sealed class BedrockNovaRealtimeSession : IRealtimeClientSession
     // For simplicity, we rely on the contentEnd sent in HandleAudioAppend.
   }
 
-  private void HandleConversationItemCreate(RealtimeClientCreateConversationItemMessage itemCreate)
+  private void HandleConversationItemCreate(CreateConversationItemRealtimeClientMessage itemCreate)
   {
     if (itemCreate.Item?.Contents is null or { Count: 0 }) return;
 
